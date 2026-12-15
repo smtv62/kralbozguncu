@@ -31,12 +31,14 @@ GROUP = "KralBozguncu"
 STREAM_REFERER = HOME_URL
 
 # Site event.html icinde sirayla denedigi base url'ler (calisan ilk base kullanilir).
-# 2026-11: eski 211/215/217/219 kapandi; site 235/237/239/241'e gecti.
-BASE_URLS = [
+# Liste site tarafinda sik degistigi icin oncelikle event.html'den canli okunur;
+# okunamazsa bu yedek liste kullanilir. 2026-12: 257 403 donuyor, 258-260 DNS
+# olu; calisanlar lordy253/255/247.
+FALLBACK_BASE_URLS = [
     "https://andro.evrenesoglu257.click/checklist/",
-    "https://andro.evrenesoglu258.click/checklist/",
-    "https://andro.evrenesoglu259.click/checklist/",
-    "https://andro.evrenesoglu260.click/checklist/",
+    "https://andro.lordy253.click/checklist/",
+    "https://andro.lordy255.click/checklist/",
+    "https://andro.lordy247.click/checklist/",
 ]
 
 HEADERS = {
@@ -85,6 +87,33 @@ def fetch_home():
     r = requests.get(HOME_URL, headers=HEADERS, timeout=25)
     r.raise_for_status()
     return r.text
+
+
+def fetch_live_base_urls():
+    """event.html icindeki ``baseurls = [...]`` listesini canli okur.
+
+    Site bu listeyi tarafinda sik degistiriyor (eski host'lar kapanip
+    yenileri aciliyor); sabit liste ile bot bayat host'lara takilip
+    hic 200 alamayabiliyor. Okunamazsa FALLBACK_BASE_URLS doner.
+    """
+    try:
+        r = requests.get(
+            HOME_URL + "event.html?id=androstreamlivess1",
+            headers=HEADERS,
+            timeout=20,
+        )
+        if r.status_code == 200:
+            m = re.search(r"baseurls\s*=\s*\[([\s\S]*?)\]", r.text)
+            if m:
+                urls = re.findall(r'"(https?://[^"]+)"', m.group(1))
+                urls = [u if u.endswith("/") else u + "/" for u in urls]
+                if urls:
+                    print(f"✅ Canli base url listesi: {len(urls)} adet")
+                    return urls
+    except Exception as e:
+        print(f"⚠️  Canli base url okunamadi: {e}")
+    print("➡️  Yedek base url listesi kullaniliyor")
+    return list(FALLBACK_BASE_URLS)
 
 
 def fetch_script_blobs(html):
@@ -180,35 +209,41 @@ def stream_path(url):
     return None
 
 
-def pick_working_base(path):
-    """Ilk calisan base url'i bulur; hicbiri 2xx vermezse ilkini kullanir."""
-    for base in BASE_URLS:
-        try:
-            r = requests.get(base + path, headers=HEADERS, timeout=12, stream=True)
-            if r.status_code == 200:
-                chunk = next(r.iter_content(256), b"")
-                if chunk.decode("utf-8", "replace").lstrip().startswith("#EXTM3U"):
-                    print(f"✅ Aktif base: {base}")
-                    return base
-        except Exception:
-            continue
-    print("⚠️  Hiç base 200 vermedi; ilk base ile devam")
-    return BASE_URLS[0]
-
-
-def verify(base, path):
-    """Stream GET ile dogrulanir; calisiyorsa (base, tam url) dondurur."""
-    url = base + path
+def check_url(url):
+    """URL GET ile dogrulanir; #EXTM3U ile basliyorsa True."""
     try:
         r = requests.get(url, headers=HEADERS, timeout=15, stream=True)
         if r.status_code != 200:
-            return None
+            return False
         chunk = next(r.iter_content(256), b"")
-        first = chunk.decode("utf-8", "replace").lstrip()
-        if first.startswith("#EXTM3U"):
-            return url
+        return chunk.decode("utf-8", "replace").lstrip().startswith("#EXTM3U")
     except Exception:
-        return None
+        return False
+
+
+def order_bases(path, bases):
+    """Ilk aday uzerinde tum base'leri tarar; calisanlari basa alir.
+
+    Boylece olumlu host'lar (403/DNS) her adayda tekrar tekrar denenmez.
+    """
+    ok = [b for b in bases if check_url(b + path)]
+    if ok:
+        print(f"✅ Aktif base: {ok[0]} ({len(ok)}/{len(bases)} calisiyor)")
+        return ok + [b for b in bases if b not in ok]
+    print("⚠️  Hiç base 200 vermedi; sirayla denenmeye devam")
+    return list(bases)
+
+
+def verify(bases, path):
+    """Stream GET ile dogrulanir; calisiyorsa tam url dondurur.
+
+    Once aktif base denenir; o aday o base'de yoksa siradaki base'lere bakilir
+    (kaynaklar her base'de ayni dosyayi tutmayabilir).
+    """
+    for base in bases:
+        url = base + path
+        if check_url(url):
+            return url
     return None
 
 
@@ -236,11 +271,11 @@ def main():
         print("❌ HIC YAYIN YOK - kral.m3u DEGISTIRILMIYOR")
         sys.exit(1)
 
-    base = pick_working_base(tasks[0][1])
+    bases = order_bases(tasks[0][1], fetch_live_base_urls())
 
     ok = 0
     with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = {pool.submit(verify, base, path): (title, path) for title, path in tasks}
+        futures = {pool.submit(verify, bases, path): (title, path) for title, path in tasks}
         for fut in as_completed(futures):
             title, path = futures[fut]
             url = fut.result()
